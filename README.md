@@ -412,7 +412,11 @@ don't depend on stepdoc. When one of them is installed, its adapter reads what
 the plugin already publishes:
 
 - **pytest-verifier**: each `verify.*` check becomes a "Verify …" line in the
-  step it was made in, taken from the `pytest_verify_results` hook. An expected
+  step it was made in, taken from the `pytest_verify_results` hook. That is
+  also true for a check made in a helper of a helper (of a helper…) of the
+  function that opened the step, methods included, and it keeps its place
+  among the step's actions (pytest-verifier 0.11+, which records the calls in
+  between; nesting deeper than 100 calls is not followed). An expected
   value given by name is symbolic in the procedure (`Verify 'Stored age':
   user["age"] == <age>`) and concrete in the report (`== 30 -> got 31 ✗`).
   Comparisons, `between`, `is_true`, `is_false`, `is_none` and `is_not_none` start

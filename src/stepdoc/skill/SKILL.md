@@ -49,6 +49,9 @@ Rules that keep the procedure readable:
    document as this run's value (`= 2048`).
 4. **Use `@step("…")` on helpers** that form one logical step (`wait_pll_lock`).
    Add `record=False` when the helper's low-level actions would only add noise.
+   Helpers may call helpers, at any depth: actions, steps and `verify` checks
+   made further down still go into the step that is open (`verify` needs
+   pytest-verifier 0.11+). No need to flatten them into the test.
 5. **Keep actions inside steps.** Actions outside any step land in an "Unscoped"
    section.
 6. **Assert inside the step it belongs to.** A failing assert is attached to its

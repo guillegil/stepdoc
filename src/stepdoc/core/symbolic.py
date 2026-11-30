@@ -92,7 +92,7 @@ def _is_skipped(frame: FrameType) -> bool:
 class Site:
     """A code location captured at event time. Cheap to create, resolved later."""
 
-    __slots__ = ("code", "lasti", "lineno", "globals", "callee", "outer")
+    __slots__ = ("code", "lasti", "lineno", "globals", "callee", "outer", "calls")
 
     def __init__(
         self,
@@ -109,6 +109,9 @@ class Site:
         self.globals = globals_
         self.callee = callee
         self.outer = outer
+        self.calls: tuple[tuple[str, int], ...] = ()
+        """With :func:`capture`'s ``stop``: the ``(file, line)`` of each call from the
+        frame running ``stop`` down to this one, outermost first (see :func:`capture`)."""
 
     @property
     def filename(self) -> str:
@@ -142,12 +145,23 @@ class Site:
         return base.with_outer(self.outer.resolution())
 
 
-def capture(skip_frames: int = 1) -> Optional[Site]:
+_MAX_CALLS = 64
+"""How far :func:`capture` looks for ``stop``'s frame."""
+
+
+def capture(skip_frames: int = 1, stop: Optional[CodeType] = None) -> Optional[Site]:
     """Capture the first user-code frame above the caller.
 
     ``skip_frames`` counts frames above :func:`capture`'s caller to ignore
     unconditionally (the bridge function). Frames in skipped modules are
     then walked over.
+
+    ``stop`` is the code of the function that opened the step being recorded
+    into. When the frame found runs other code (a helper of that function, or a
+    helper's helper), the site's ``calls`` are the lines of the user frames from
+    the one running ``stop`` down to the frame found, outermost first: they tell
+    in which order entries made in different helpers ran. They stay empty when
+    ``stop``'s frame is not within :data:`_MAX_CALLS` frames.
     """
     try:
         inner = sys._getframe(1 + skip_frames)
@@ -165,7 +179,27 @@ def capture(skip_frames: int = 1) -> Optional[Site]:
         frame = frame.f_back
     if frame is None:
         return None
-    return _site(frame, inner.f_code)
+    site = _site(frame, inner.f_code)
+    if stop is not None and frame.f_code is not stop:
+        site.calls = _calls(frame.f_back, stop)
+    return site
+
+
+def _calls(frame: Optional[FrameType], stop: CodeType) -> tuple[tuple[str, int], ...]:
+    found: list[tuple[str, int]] = []
+    for _ in range(_MAX_CALLS):
+        if frame is None:
+            return ()
+        code = frame.f_code
+        skipped = _skip_by_code.get(code)
+        if skipped is None:
+            skipped = _is_skipped(frame)
+        if not skipped:
+            found.append((code.co_filename, frame.f_lineno))
+            if code is stop:
+                return tuple(found[::-1])
+        frame = frame.f_back
+    return ()
 
 
 def _site(frame: FrameType, callee: Optional[CodeType]) -> Site:

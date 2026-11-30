@@ -134,6 +134,10 @@ class Recorder:
             opened_in=self.section,
             within=within,
         )
+        site = capture(0, None if parent is None else parent.code)
+        if site is not None:
+            s.code = site.code
+            s.calls = tuple(Location(f, n) for f, n in site.calls)
         if parent is None:
             self.steps.append(s)
         else:
@@ -1202,7 +1206,8 @@ def record_action(
         meta=redact(meta) if meta else meta,
     )
     if rec.symbolic:
-        a.site = capture(bridge_frames)
+        step = rec.current_step
+        a.site = capture(bridge_frames, None if step is None else step.code)
         a.value_from = value_from
         a.target_fields = tuple(target_from)
         a.target_template = template

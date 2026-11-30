@@ -50,6 +50,33 @@ def statement_span(path: str, line: int) -> tuple[int, int]:
     return end
 
 
+@lru_cache(maxsize=8192)
+def function_of(path: str, line: int) -> Optional[tuple[int, int]]:
+    """The lines of the innermost ``def`` holding ``line`` (``(0, 0)`` at module level), or
+    ``None`` when the source cannot be read. Two lines with the same answer run in the same
+    function, so their order in the file is the order they ran in (loops aside)."""
+    spans = _function_spans(path)
+    if spans is None:
+        return None
+    best = (0, 0)
+    for first, last in spans:
+        if first <= line <= last and (best == (0, 0) or first >= best[0]):
+            best = (first, last)
+    return best
+
+
+@lru_cache(maxsize=256)
+def _function_spans(path: str) -> Optional[tuple[tuple[int, int], ...]]:
+    tree = _tree(path)
+    if tree is None:
+        return None
+    return tuple(
+        (node.lineno, node.end_lineno or node.lineno)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+
+
 @lru_cache(maxsize=256)
 def _statement_ends(path: str) -> dict[int, tuple[int, int]]:
     """For each line a statement starts on (its own line, or its first
