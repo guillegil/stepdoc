@@ -3,7 +3,8 @@
 pytest-verifier (the ``verify`` fixture) judges checks and passes them, at the
 end of each test phase, to its ``pytest_verify_results`` hook as JSON-safe
 descriptors. This adapter places each one in the step it was made in, using the
-descriptor's ``location`` (and ``called_from`` for checks made in helpers), and
+descriptor's ``location`` (and ``called_from`` for checks made in helpers, and
+``called_via`` for helpers called by helpers), and
 renders expected values given by name symbolically in the procedure
 (``'Stored age' == <age>``). Operand names given to a check (``actual_name=``,
 ``expected_name=``) word it in place of what the source says: their generic form
@@ -21,7 +22,7 @@ import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 import pytest
 
@@ -30,7 +31,7 @@ from ..core.recorder import Recorder
 from ..core.symbolic import Params
 from ..core.symbolic import target_pattern
 from . import Adapter, Host
-from ._source import argument, calls_at, same_file, source_text, statement_span, symbolic
+from ._source import argument, calls_at, function_of, same_file, source_text, statement_span, symbolic
 
 _SECTION: dict[str, Section] = {"setup": "setup", "call": "procedure", "teardown": "teardown"}
 
@@ -85,6 +86,20 @@ def _location(text: Any, root: str) -> Optional[Location]:
         return None
     where = _where(text, root)
     return None if where is None else Location(*where)
+
+
+_MAX_VIA = 100
+"""At most this many lines of ``called_via`` are read (pytest-verifier reads 100 frames)."""
+
+
+def _anchors(d: Mapping[str, Any], location: Optional[Location], root: str) -> list[Location]:
+    """The lines that led to a check, innermost first: where it was made, the calls of the
+    helpers in between (``called_via``, outermost first in the record; pytest-verifier 0.11+),
+    and the test's own line (``called_from``). A step opened at any of them holds the check."""
+    via = d.get("called_via")
+    calls = [_location(v, root) for v in reversed(via[-_MAX_VIA:])] if isinstance(via, list) else []
+    found = [location, *calls, _location(d.get("called_from"), root)]
+    return [a for a in found if a is not None]
 
 
 @lru_cache(maxsize=4096)
@@ -794,7 +809,7 @@ class _Placer:
         check, wording = _build(d, self.root, self.rec.params)
         if check.note is None:
             check.note_from_comment = True  # looked up when the recorder resolves
-        anchors = [a for a in (check.location, _location(d.get("called_from"), self.root)) if a]
+        anchors = _anchors(d, check.location, self.root)
         lines = [(_norm(a.file), a.line) for a in anchors]
         best: Optional[int] = None
         for i in self._candidates():
@@ -914,25 +929,74 @@ class _Placer:
         self, i: int, s: Step, anchors: list[Location], span: Optional[tuple[int, int]] = None
     ) -> int:
         """Where the check goes among the step's entries: before the first entry,
-        from the last insertion on, made on a later line of the same file (after
-        the call's last line, when the call spans several). The line is the
-        anchor inside the step's block: the check's own, else the line of the
-        test that called the helper that made it."""
+        from the last insertion on, that ran after it.
+
+        The lines that led to the check (``anchors``, innermost first: its own,
+        the helpers' calls, the test's) are compared with the lines that led to
+        each entry (``calls``, then its own line), from the function that opened
+        the step down: where the two first part, an entry on a later line of the
+        same function (after the call's last line, when the call spans several)
+        ran after the check. An entry with no line in common with the check is
+        compared, as before, with the anchor inside the step's block."""
         start = self.next_index.get(i, 0)
+        if not anchors:
+            return len(s.entries)
         same = [a for a in anchors if s.location and same_file(a.file, s.location.file)]
         span_i = self.spans.get(i)
         inside = [a for a in same if span_i is not None and span_i[1] <= a.line <= span_i[2]]
         anchor = inside[0] if inside else (same[0] if same else None)
-        if anchor is None:
-            return len(s.entries)
-        after = anchor.line
-        if span is not None and anchor is anchors[0] and span[0] <= anchor.line <= span[1]:
-            after = span[1]
+        path = anchors[::-1]  # outermost first, like an entry's calls
+        own = len(path) - 1
+        fallback = next((own - k for k, a in enumerate(anchors) if a is anchor), own)
+
+        def after(k: int) -> int:
+            line = path[k].line
+            if span is not None and k == own and span[0] <= line <= span[1]:
+                return span[1]
+            return line
+
         for j in range(start, len(s.entries)):
-            loc = s.entries[j].location
-            if loc is not None and same_file(loc.file, anchor.file) and loc.line > after:
+            entry = s.entries[j]
+            loc = entry.location
+            if loc is None:
+                continue
+            ran_after = _ran_after(path, [*getattr(entry, "calls", ()), loc], after)
+            if ran_after is None and anchor is not None:
+                ran_after = same_file(loc.file, anchor.file) and loc.line > after(fallback)
+            if ran_after:
                 return j
         return len(s.entries)
+
+
+def _function(a: Location) -> Optional[tuple[str, tuple[int, int]]]:
+    found = function_of(a.file, a.line)
+    return None if found is None else (_norm(a.file), found)
+
+
+def _ran_after(
+    check: list[Location], entry: list[Location], after: Callable[[int], int]
+) -> Optional[bool]:
+    """Whether an entry ran after a check, from the lines that led to each
+    (outermost first), or ``None`` when they have no function in common."""
+    if not entry:
+        return None
+    top = _function(entry[0])
+    if top is None:
+        return None
+    ks = [k for k, a in enumerate(check) if _function(a) == top]
+    if not ks:
+        return None
+    k = ks[-1]  # the innermost frame of that function, as the entry's walk found it
+    for e in entry:
+        if k >= len(check):
+            return False  # made in a call on the check's own line: before the check
+        c = check[k]
+        if _function(e) != _function(c):
+            return False  # they parted in different functions: keep the order so far
+        if e.line != c.line:
+            return e.line > after(k)
+        k += 1
+    return False  # the entry is a call that led to the check: it ran first
 
 
 def _targets(read: Action) -> tuple[str, str]:

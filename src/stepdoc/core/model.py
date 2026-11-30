@@ -67,6 +67,10 @@ class Action:
     symbolic: bool = False
     """False when the source could not be found (SYM-5): render the concrete value."""
     location: Optional[Location] = None
+    calls: tuple[Location, ...] = field(default=(), repr=False, compare=False)
+    """When the action was made in a helper of the function that opened its step:
+    the lines of the calls that led to it, from that function down, outermost
+    first. Adapters order late checks among entries with it. Never serialised."""
     read_expr: Optional[str] = field(default=None, repr=False, compare=False)
     """For results: source of the expression that produced the value (``dat.txfe``),
     so a check on the same line can tell which read is its checked value."""
@@ -90,6 +94,8 @@ class Action:
                 self.symbolic_target = self.target
             return
         self.location = Location(site.filename, site.lineno)
+        if site.calls:
+            self.calls = tuple(Location(f, n) for f, n in site.calls)
         res: Resolution = site.resolution()
         if not res.found:
             self.symbolic_target = self.target
@@ -264,6 +270,10 @@ class Repeat:
     def location(self) -> Optional[Location]:
         return self.entries[0].location if self.entries else None
 
+    @property
+    def calls(self) -> tuple[Location, ...]:
+        return getattr(self.entries[0], "calls", ()) if self.entries else ()
+
 
 @dataclass
 class Loop:
@@ -309,6 +319,11 @@ class Step:
     opened_in: Optional[Section] = field(default=None, repr=False, compare=False)
     """The section of the phase the step was opened in. For a pre-condition, the
     only phase whose late checks (an adapter's) may be its own. Never serialised."""
+    code: Any = field(default=None, repr=False, compare=False)
+    """The code of the function that opened the step (a ``CodeType``). Never serialised."""
+    calls: tuple[Location, ...] = field(default=(), repr=False, compare=False)
+    """As ``Action.calls``: the lines of the calls from the function that opened
+    the parent step down to this step's ``location``. Never serialised."""
     within: Optional["Step"] = field(default=None, repr=False, compare=False)
     """For a pre-condition written inside a step (PRE-2): that step. The record
     lists the pre-condition at the top level; adapters that match checks by

@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- Helpers that call helpers. A pytest-verifier check made in a helper of the
+  helper that opened a step (at any depth, methods too) now goes into that
+  step, in the order it was made among the step's actions. Before, only a
+  check made in the function that opened the step, or in the test itself, was
+  placed, and the others went under "Unscoped", so tests had to be flattened.
+  It reads the calls in between from the check's `called_via` (pytest-verifier
+  0.11+; earlier versions place checks as before). Actions and steps made in
+  helpers remember the calls from the function that opened their step (at
+  most 64 frames, not serialised), which orders a check among entries made in
+  other helpers. Checks of a fixture's helpers go into the fixture's step.
 - LaTeX procedure and report (OUT-8). A `.tex` path for `--stepdoc-procedure`
   or `--stepdoc-report` (and `stepdoc render`, `--format tex`) writes a LaTeX
   fragment to `\input` into any document: no `\documentclass` and no

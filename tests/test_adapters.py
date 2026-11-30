@@ -65,13 +65,18 @@ class Verify:
         frame = sys._getframe(3)  # _where <- _add <- equal <- the caller
         here = f"{os.path.relpath(frame.f_code.co_filename, root)}:{frame.f_lineno}"
         test = getattr(self.item, "function", None)
+        via = []
+        frame = frame.f_back
         while frame is not None and test is not None and frame.f_code is not test.__code__:
+            via.append(f"{os.path.relpath(frame.f_code.co_filename, root)}:{frame.f_lineno}")
             frame = frame.f_back
         where = {"location": here}
         if frame is not None:
             outer = f"{os.path.relpath(frame.f_code.co_filename, root)}:{frame.f_lineno}"
             if outer != here:
                 where["called_from"] = outer
+            if via:
+                where["called_via"] = via[::-1]  # pytest-verifier 0.11: the calls in between
         return where
 
     def equal(self, actual, expected, *, name):
@@ -176,6 +181,103 @@ def test_verify_checks_go_into_their_steps(verify_project):
     assert "2. Check stored user   ✗" in report
     assert "2.1. Verify 'Stored age': user[\"age\"] == 30 -> got 31   ✗" in report
     assert "1. Create user   ✓" in report
+
+
+NESTED_TESTS = '''
+from stepdoc import step
+
+
+def level3(dev, verify, w):
+    dev.write("pulse.width", w)
+    verify.equal(w, w, name="Width")
+
+
+def level2(dev, verify, w):
+    verify.equal(w > 0, True, name="Positive")
+    level3(dev, verify, w)
+    dev.write("pulse.period", w * 2)
+    verify.equal(w * 2, w * 2, name="Period")
+
+
+def level1(dev, verify, w):
+    with step("Configure"):
+        dev.write("ctrl.enable", 1)
+        level2(dev, verify, w)
+    with step("Finish"):
+        level2(dev, verify, w + 1)
+
+
+class Bench:
+    def __init__(self, dev, verify):
+        self.dev, self.verify = dev, verify
+
+    def top(self):
+        with step("Method step"):
+            self.mid()
+
+    def mid(self):
+        self.low()
+        self.verify.equal(2, 2, name="Mid")
+
+    def low(self):
+        self.dev.write("dac.level", 7)
+        self.verify.equal(7, 7, name="Low")
+
+
+def test_nested(dev, verify):
+    level1(dev, verify, 5)
+
+
+def test_methods(dev, verify):
+    Bench(dev, verify).top()
+'''
+
+DEV_CONFTEST = '''
+import pytest
+import stepdoc
+
+
+class Dev:
+    def write(self, target, value):
+        stepdoc.record_action(f"dev.{target}", "write", value, value_from=("value",))
+
+
+@pytest.fixture
+def dev():
+    return Dev()
+'''
+
+
+def test_checks_of_helpers_called_by_helpers_go_into_their_steps(verify_project):
+    """A step opened in a helper holds the checks its helpers' helpers make, in the
+    order they were made among the actions (pytest-verifier's ``called_via``)."""
+    verify_project.makeconftest(DEV_CONFTEST)
+    verify_project.makepyfile(test_nested=NESTED_TESTS)
+    run(verify_project, "test_nested.py", "--stepdoc-record=run.json", "--stepdoc-procedure=procedure.txt")
+    procedure = (verify_project.path / "procedure.txt").read_text().splitlines()
+    numbered = [line.rstrip() for line in procedure if line.strip()[:1].isdigit()]
+    assert numbered == [
+        "1. Configure",
+        "   1.1. dev.ctrl.enable = 1",
+        "   1.2. Verify 'Positive': w > 0 == True",
+        "   1.3. dev.pulse.width = <w>",
+        "   1.4. Verify 'Width': w == <w>",
+        "   1.5. dev.pulse.period = <w * 2>",
+        "   1.6. Verify 'Period': w * 2 == <w * 2>",
+        "2. Finish",
+        "   2.1. Verify 'Positive': w > 0 == True",
+        "   2.2. dev.pulse.width = <w>",
+        "   2.3. Verify 'Width': w == <w>",
+        "   2.4. dev.pulse.period = <w * 2>",
+        "   2.5. Verify 'Period': w * 2 == <w * 2>",
+        "1. Method step",
+        "   1.1. dev.dac.level = 7",
+        "   1.2. Verify 'Low' == 7",
+        "   1.3. Verify 'Mid' == 2",
+    ]
+    record = json.loads((verify_project.path / "run.json").read_text())
+    nested, methods = record["tests"]
+    assert nested["unscoped"] == [] and methods["unscoped"] == []
 
 
 def test_without_the_adapter_steps_are_unknown(verify_project):
